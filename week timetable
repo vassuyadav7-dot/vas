@@ -1,0 +1,312 @@
+"""
+Single-file Flask web application that provides an interactive timetable editor.
+
+Features:
+- View timetable grid (days Mon-Fri, configurable time slots).
+- Add events (title, day, start time, end time, color) via form.
+- Events are stored in a local JSON file (timetable.json) so they persist across restarts.
+- Delete events and export timetable to CSV.
+
+Run:
+1. pip install flask
+2. python flask_timetable_single_file.py
+3. Open http://127.0.0.1:5000 in your browser
+
+This file contains both the Flask backend and the HTML/CSS/JS rendered via render_template_string,
+so you only need this single Python file to run the app.
+"""
+from flask import Flask, request, jsonify, render_template_string, send_file, redirect, url_for
+import json
+import os
+import csv
+from datetime import datetime
+
+DATA_FILE = 'timetable.json'
+
+app = Flask(__name__)
+app.config['JSON_SORT_KEYS'] = False
+
+# Default timetable structure (if no data file exists yet)
+DEFAULT_SLOTS = [
+    "08:00", "09:00", "10:00", "11:00", "12:00",
+    "13:00", "14:00", "15:00", "16:00", "17:00"
+]
+DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"]
+
+# Utility functions to load/save events
+def load_events():
+    if not os.path.exists(DATA_FILE):
+        return []
+    with open(DATA_FILE, 'r', encoding='utf-8') as f:
+        try:
+            return json.load(f)
+        except Exception:
+            return []
+
+def save_events(events):
+    with open(DATA_FILE, 'w', encoding='utf-8') as f:
+        json.dump(events, f, indent=2)
+
+# Ensure file exists with empty list
+if not os.path.exists(DATA_FILE):
+    save_events([])
+
+# Routes
+@app.route('/')
+def index():
+    # Render single-page timetable app
+    html = r"""
+    <!doctype html>
+    <html lang="en">
+    <head>
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width, initial-scale=1">
+      <title>Timetable Editor</title>
+      <style>
+        body { font-family: Arial, sans-serif; margin: 20px; }
+        h1 { text-align: center; }
+        .container { display: flex; gap: 20px; }
+        .timetable { border-collapse: collapse; width: 70%; }
+        .timetable th, .timetable td { border: 1px solid #ddd; padding: 8px; text-align: center; min-width: 120px; vertical-align: top; }
+        .timetable th { background: #f4f4f4; }
+        .slot { font-size: 0.85rem; padding: 4px; margin: 2px; border-radius: 6px; color: #fff; cursor: pointer; }
+        form { width: 30%; padding: 12px; border: 1px solid #eee; border-radius: 8px; height: fit-content; }
+        label { display:block; margin-top: 8px; }
+        input, select { width: 100%; padding: 6px; margin-top: 4px; box-sizing: border-box; }
+        button { margin-top: 10px; padding: 8px 12px; }
+        .small { font-size: 0.85rem; color: #666; }
+        .controls { display:flex; gap:8px; margin-bottom:12px; }
+      </style>
+    </head>
+    <body>
+      <h1>Timetable Editor</h1>
+      <div class="controls">
+        <button onclick="exportCSV()">Export CSV</button>
+        <button onclick="clearAll()">Clear All</button>
+        <div class="small">Note: Events are saved locally on the server in <code>timetable.json</code>.</div>
+      </div>
+      <div class="container">
+        <table class="timetable" id="timetable">
+          <thead>
+            <tr>
+              <th>Time</th>
+              {% for day in days %}
+                <th>{{day}}</th>
+              {% endfor %}
+            </tr>
+          </thead>
+          <tbody id="timetable-body">
+            {% for slot in slots %}
+              <tr>
+                <td><strong>{{slot}}</strong></td>
+                {% for day in days %}
+                  <td data-day="{{day}}" data-time="{{slot}}" id="cell-{{day}}-{{slot}}"></td>
+                {% endfor %}
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+
+        <form id="event-form" onsubmit="return addEvent();">
+          <h3>Add / Delete Event</h3>
+          <label>Title
+            <input type="text" id="title" required>
+          </label>
+          <label>Day
+            <select id="day">
+              {% for day in days %}
+                <option value="{{day}}">{{day}}</option>
+              {% endfor %}
+            </select>
+          </label>
+          <label>Start Time
+            <select id="start_time">
+              {% for slot in slots %}
+                <option value="{{slot}}">{{slot}}</option>
+              {% endfor %}
+            </select>
+          </label>
+          <label>End Time
+            <select id="end_time">
+              {% for slot in slots %}
+                <option value="{{slot}}">{{slot}}</option>
+              {% endfor %}
+            </select>
+          </label>
+          <label>Color
+            <input type="color" id="color" value="#3498db">
+          </label>
+          <label>Optional ID (for deletion)
+            <input type="text" id="event_id" placeholder="leave empty for add">
+            <div class="small">If you want to delete an event, paste its ID and click Delete</div>
+          </label>
+          <div style="display:flex; gap:8px;">
+            <button type="submit">Add Event</button>
+            <button type="button" onclick="deleteById()">Delete by ID</button>
+          </div>
+          <div class="small" style="margin-top:8px;">Click an existing event in the grid to copy its ID into the form for quick deletion.</div>
+        </form>
+      </div>
+
+      <script>
+        async function fetchEvents(){
+          const res = await fetch('/events');
+          const data = await res.json();
+          return data;
+        }
+
+        function clearGrid(){
+          document.querySelectorAll('[id^="cell-"]').forEach(c => c.innerHTML = '');
+        }
+
+        function timeToIndex(t){
+          // simple mapping by comparing HH:MM strings in the slots list from server-rendered variable
+          return slots.indexOf(t);
+        }
+
+        // slots and days are injected by templating
+        const slots = {{ slots|tojson }};
+        const days = {{ days|tojson }};
+
+        function renderEvents(events){
+          clearGrid();
+          events.forEach(ev => {
+            // place the event in the start time cell; if multi-slot, append to following cells
+            const start = ev.start_time;
+            const end = ev.end_time;
+            const day = ev.day;
+            const id = ev.id;
+            const title = ev.title;
+            const color = ev.color || '#333';
+            const startIdx = slots.indexOf(start);
+            const endIdx = slots.indexOf(end);
+            const span = Math.max(1, (endIdx - startIdx) || 1);
+
+            // create element
+            const el = document.createElement('div');
+            el.className = 'slot';
+            el.style.background = color;
+            el.innerHTML = `<strong>${title}</strong><br><small>ID: ${id}</small>`;
+            el.onclick = () => { document.getElementById('event_id').value = id; };
+
+            // insert into the start cell
+            const startCell = document.getElementById(`cell-${day}-${start}`);
+            if(startCell) startCell.appendChild(el);
+          });
+        }
+
+        async function loadAndRender(){
+          const events = await fetchEvents();
+          renderEvents(events);
+        }
+
+        async function addEvent(){
+          const payload = {
+            title: document.getElementById('title').value,
+            day: document.getElementById('day').value,
+            start_time: document.getElementById('start_time').value,
+            end_time: document.getElementById('end_time').value,
+            color: document.getElementById('color').value
+          };
+          const res = await fetch('/add_event', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
+          });
+          const data = await res.json();
+          if(data.ok) {
+            await loadAndRender();
+            document.getElementById('event-form').reset();
+          } else {
+            alert('Error: ' + (data.error || 'unknown'));
+          }
+          return false; // prevent form submit
+        }
+
+        async function deleteById(){
+          const id = document.getElementById('event_id').value.trim();
+          if(!id){ alert('Please enter event ID to delete'); return; }
+          const res = await fetch('/delete_event', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ id }) });
+          const data = await res.json();
+          if(data.ok){ await loadAndRender(); document.getElementById('event-form').reset(); } else { alert(data.error || 'delete failed'); }
+        }
+
+        async function exportCSV(){
+          window.location = '/export';
+        }
+
+        async function clearAll(){
+          if(!confirm('Clear all events? This cannot be undone.')) return;
+          const res = await fetch('/clear', { method: 'POST' });
+          const data = await res.json();
+          if(data.ok) loadAndRender();
+        }
+
+        // initial load
+        loadAndRender();
+      </script>
+    </body>
+    </html>
+    """
+    # render_template_string allows us to pass variables directly
+    return render_template_string(html, slots=DEFAULT_SLOTS, days=DAYS)
+
+@app.route('/events')
+def get_events():
+    events = load_events()
+    return jsonify(events)
+
+@app.route('/add_event', methods=['POST'])
+def add_event():
+    data = request.get_json() or {}
+    title = data.get('title', '').strip()
+    day = data.get('day')
+    start_time = data.get('start_time')
+    end_time = data.get('end_time')
+    color = data.get('color', '#3498db')
+    if not title or day not in DAYS or start_time not in DEFAULT_SLOTS or end_time not in DEFAULT_SLOTS:
+        return jsonify({'ok': False, 'error': 'Invalid input'}), 400
+    # simple id
+    ev_id = datetime.utcnow().strftime('%Y%m%d%H%M%S%f')
+    new_ev = {
+        'id': ev_id,
+        'title': title,
+        'day': day,
+        'start_time': start_time,
+        'end_time': end_time,
+        'color': color
+    }
+    events = load_events()
+    events.append(new_ev)
+    save_events(events)
+    return jsonify({'ok': True, 'event': new_ev})
+
+@app.route('/delete_event', methods=['POST'])
+def delete_event():
+    data = request.get_json() or {}
+    ev_id = data.get('id')
+    if not ev_id:
+        return jsonify({'ok': False, 'error': 'Missing id'}), 400
+    events = load_events()
+    new_events = [e for e in events if e.get('id') != ev_id]
+    if len(new_events) == len(events):
+        return jsonify({'ok': False, 'error': 'ID not found'}), 404
+    save_events(new_events)
+    return jsonify({'ok': True})
+
+@app.route('/export')
+def export_csv():
+    events = load_events()
+    csv_file = 'timetable_export.csv'
+    with open(csv_file, 'w', newline='', encoding='utf-8') as f:
+        writer = csv.writer(f)
+        writer.writerow(['id', 'title', 'day', 'start_time', 'end_time', 'color'])
+        for e in events:
+            writer.writerow([e.get('id'), e.get('title'), e.get('day'), e.get('start_time'), e.get('end_time'), e.get('color')])
+    return send_file(csv_file, as_attachment=True)
+
+@app.route('/clear', methods=['POST'])
+def clear_events():
+    save_events([])
+    return jsonify({'ok': True})
+
+if __name__ == '__main__':
+    app.run(debug=True)
